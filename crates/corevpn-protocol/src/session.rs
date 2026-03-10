@@ -129,6 +129,10 @@ pub struct ProtocolSession {
     use_tls_auth: bool,
     /// tls-auth key
     tls_auth_key: Option<corevpn_crypto::HmacAuth>,
+    /// Use tls-crypt
+    use_tls_crypt: bool,
+    /// tls-crypt key
+    tls_crypt_key: Option<corevpn_crypto::TlsCryptKey>,
     /// Replay window for tls-auth packet IDs
     replay_window: ReplayWindow,
     /// Outgoing tls-auth packet ID counter (for replay protection)
@@ -155,6 +159,8 @@ impl ProtocolSession {
             peer_id: None,
             use_tls_auth: false,
             tls_auth_key: None,
+            use_tls_crypt: false,
+            tls_crypt_key: None,
             replay_window: ReplayWindow::new(),
             tls_auth_packet_id: 1, // OpenVPN packet IDs start at 1 (0 is invalid)
             created_at: Instant::now(),
@@ -199,7 +205,17 @@ impl ProtocolSession {
     /// Enable tls-auth
     pub fn set_tls_auth(&mut self, key: corevpn_crypto::HmacAuth) {
         self.use_tls_auth = true;
+        self.use_tls_crypt = false;
         self.tls_auth_key = Some(key);
+        self.tls_crypt_key = None;
+    }
+
+    /// Enable tls-crypt
+    pub fn set_tls_crypt(&mut self, key: corevpn_crypto::TlsCryptKey) {
+        self.use_tls_crypt = true;
+        self.use_tls_auth = false;
+        self.tls_crypt_key = Some(key);
+        self.tls_auth_key = None;
     }
 
     /// Update the cipher suite (e.g., after NCP cipher negotiation)
@@ -211,38 +227,44 @@ impl ProtocolSession {
     pub fn process_packet(&mut self, data: &[u8]) -> Result<ProcessedPacket> {
         self.last_activity = Instant::now();
 
+        let decoded = if self.use_tls_crypt {
+            self.unwrap_tls_crypt(data)?
+        } else {
+            Bytes::copy_from_slice(data)
+        };
+
         // Verify HMAC if tls-auth enabled for control packets
         if self.use_tls_auth {
             if let Some(key) = &self.tls_auth_key {
-                if !data.is_empty() && OpCode::from_byte(data[0])?.is_control() {
+                if !decoded.is_empty() && OpCode::from_byte(decoded[0])?.is_control() {
                     // OpenVPN tls-auth wire format:
                     // [opcode(1)] [session_id(8)] [HMAC(32)] [pid(4)] [time(4)] [rest...]
                     //
                     // HMAC covers (via swap_hmac rearrangement):
                     // [pid(4)] [time(4)] [opcode(1)] [session_id(8)] [rest...]
                     // = data[41..49] ++ data[0..9] ++ data[49..]
-                    if data.len() < 49 {
+                    if decoded.len() < 49 {
                         return Err(ProtocolError::PacketTooShort {
                             expected: 49,
-                            got: data.len(),
+                            got: decoded.len(),
                         });
                     }
 
                     let mut hmac = [0u8; 32];
-                    hmac.copy_from_slice(&data[9..41]); // HMAC at offset 9
+                    hmac.copy_from_slice(&decoded[9..41]); // HMAC at offset 9
 
                     // Build HMAC input: pid + time + opcode + session_id + rest
-                    let mut hmac_input = Vec::with_capacity(8 + 9 + data.len() - 49);
-                    hmac_input.extend_from_slice(&data[41..49]); // pid(4) + time(4)
-                    hmac_input.extend_from_slice(&data[0..9]);   // opcode(1) + session_id(8)
-                    hmac_input.extend_from_slice(&data[49..]);   // rest
+                    let mut hmac_input = Vec::with_capacity(8 + 9 + decoded.len() - 49);
+                    hmac_input.extend_from_slice(&decoded[41..49]); // pid(4) + time(4)
+                    hmac_input.extend_from_slice(&decoded[0..9]);   // opcode(1) + session_id(8)
+                    hmac_input.extend_from_slice(&decoded[49..]);   // rest
 
                     key.verify(&hmac_input, &hmac)?;
                 }
             }
         }
 
-        let packet = Packet::parse(data, self.use_tls_auth)?;
+        let packet = Packet::parse(&decoded, self.use_tls_auth)?;
 
         match packet {
             Packet::Control(ctrl) => self.process_control_packet(ctrl),
@@ -582,6 +604,38 @@ impl ProtocolSession {
     }
 
     fn maybe_wrap_tls_auth(&mut self, data: Bytes) -> Bytes {
+        if self.use_tls_crypt {
+            if let Some(key) = &self.tls_crypt_key {
+                if data.len() < 9 {
+                    return data;
+                }
+
+                let packet_id = self.tls_auth_packet_id;
+                self.tls_auth_packet_id += 1;
+
+                let timestamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs() as u32;
+
+                let pid_bytes = packet_id.to_be_bytes();
+                let time_bytes = timestamp.to_be_bytes();
+
+                let mut header_with_pid = Vec::with_capacity(17);
+                header_with_pid.extend_from_slice(&data[0..9]);
+                header_with_pid.extend_from_slice(&pid_bytes);
+                header_with_pid.extend_from_slice(&time_bytes);
+
+                let (tag, ciphertext) = key.encrypt_control(&header_with_pid, &data[9..]);
+
+                let mut output = Vec::with_capacity(49 + ciphertext.len());
+                output.extend_from_slice(&header_with_pid);
+                output.extend_from_slice(&tag);
+                output.extend_from_slice(&ciphertext);
+                return Bytes::from(output);
+            }
+        }
+
         if self.use_tls_auth {
             if let Some(key) = &self.tls_auth_key {
                 // OpenVPN tls-auth wire format:
@@ -633,6 +687,45 @@ impl ProtocolSession {
             }
         }
         data
+    }
+
+    fn unwrap_tls_crypt(&mut self, data: &[u8]) -> Result<Bytes> {
+        let opcode = OpCode::from_byte(
+            *data
+                .first()
+                .ok_or(ProtocolError::PacketTooShort { expected: 1, got: 0 })?,
+        )?;
+
+        if !opcode.is_control() {
+            return Ok(Bytes::copy_from_slice(data));
+        }
+
+        if data.len() < 49 {
+            return Err(ProtocolError::PacketTooShort {
+                expected: 49,
+                got: data.len(),
+            });
+        }
+
+        let packet_id = u32::from_be_bytes(data[9..13].try_into().unwrap());
+        if !self.replay_window.check_and_update(packet_id) {
+            return Err(ProtocolError::ReplayDetected);
+        }
+
+        let key = self
+            .tls_crypt_key
+            .as_ref()
+            .ok_or_else(|| ProtocolError::InvalidPacket("tls-crypt enabled without key".into()))?;
+
+        let mut tag = [0u8; 32];
+        tag.copy_from_slice(&data[17..49]);
+
+        let plaintext = key.decrypt_control(&data[..17], &tag, &data[49..])?;
+
+        let mut inner = Vec::with_capacity(9 + plaintext.len());
+        inner.extend_from_slice(&data[..9]);
+        inner.extend_from_slice(&plaintext);
+        Ok(Bytes::from(inner))
     }
 
     /// Rotate to next key ID (for rekeying)
@@ -729,5 +822,22 @@ mod tests {
         // Verify message_packet_id = 0 (first outgoing packet)
         let msg_pid = u32::from_be_bytes(response[22..26].try_into().unwrap());
         assert_eq!(msg_pid, 0);
+    }
+
+    #[test]
+    fn test_tls_crypt_hard_reset_roundtrip() {
+        let ta_key = [0x5au8; 256];
+        let client_key = corevpn_crypto::TlsCryptKey::from_ta_key(&ta_key, false).unwrap();
+        let server_key = corevpn_crypto::TlsCryptKey::from_ta_key(&ta_key, true).unwrap();
+
+        let mut client = ProtocolSession::new_client(CipherSuite::Aes256Gcm);
+        let mut server = ProtocolSession::new_server(CipherSuite::Aes256Gcm);
+        client.set_tls_crypt(client_key);
+        server.set_tls_crypt(server_key);
+
+        let hard_reset = client.create_hard_reset_client().unwrap();
+        let result = server.process_packet(&hard_reset).unwrap();
+
+        assert!(matches!(result, ProcessedPacket::HardReset { .. }));
     }
 }

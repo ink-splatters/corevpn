@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 
 use crate::{ProtocolError, Result};
 
@@ -126,23 +126,25 @@ impl ReliableTransport {
 
     /// Process received packet
     ///
-    /// Returns the payload if this is the next expected packet,
-    /// otherwise buffers it for later delivery.
+    /// Returns the in-order payloads that can now be delivered contiguously,
+    /// otherwise buffers them for later delivery.
     pub fn receive(&mut self, packet_id: u32, data: Bytes) -> Result<Option<Bytes>> {
         // Queue ACK
         self.pending_acks.push_back(packet_id);
 
         if packet_id == self.next_recv_id {
-            // In order - deliver immediately
+            // In order - deliver immediately, including any buffered
+            // successors that have now become contiguous.
+            let mut delivered = BytesMut::with_capacity(data.len());
+            delivered.extend_from_slice(&data);
             self.next_recv_id = self.next_recv_id.wrapping_add(1);
 
-            // Check for buffered packets that can now be delivered
-            while let Some(_buffered) = self.out_of_order.remove(&self.next_recv_id) {
+            while let Some(buffered) = self.out_of_order.remove(&self.next_recv_id) {
+                delivered.extend_from_slice(&buffered);
                 self.next_recv_id = self.next_recv_id.wrapping_add(1);
-                // Note: in a real implementation, we'd queue these for delivery
             }
 
-            Ok(Some(data))
+            Ok(Some(delivered.freeze()))
         } else if packet_id > self.next_recv_id {
             // Out of order - buffer
             // Security: Limit buffer size to prevent DoS
@@ -357,7 +359,7 @@ mod tests {
 
         // Receive packet 0
         let data = transport.receive(0, Bytes::from_static(b"first")).unwrap();
-        assert!(data.is_some());
+        assert_eq!(data.unwrap(), Bytes::from_static(b"first"));
 
         // Receive packet 2 (out of order)
         let data = transport.receive(2, Bytes::from_static(b"third")).unwrap();
@@ -365,9 +367,7 @@ mod tests {
 
         // Receive packet 1
         let data = transport.receive(1, Bytes::from_static(b"second")).unwrap();
-        assert!(data.is_some());
-
-        // Packet 2 should now be deliverable (in a real impl)
+        assert_eq!(data.unwrap(), Bytes::from_static(b"secondthird"));
     }
 
     #[test]

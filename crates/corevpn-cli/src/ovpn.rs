@@ -1,18 +1,34 @@
 //! OpenVPN configuration file (.ovpn) parser
 //!
-//! Parses .ovpn files including inline certificate blocks for use
-//! with the CoreVPN client.
+//! Parses `.ovpn` files, including inline blocks and referenced files,
+//! for use with the CoreVPN client.
 
-use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+
+/// Remote endpoint from an OpenVPN client config.
+#[derive(Debug, Clone)]
+pub struct RemoteEndpoint {
+    /// Hostname or IP address
+    pub host: String,
+    /// UDP/TCP port
+    pub port: u16,
+}
+
+impl std::fmt::Display for RemoteEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.host, self.port)
+    }
+}
 
 /// Parsed OpenVPN client configuration
 #[derive(Debug)]
 pub struct OvpnConfig {
-    /// Remote server address and port
-    pub remote: SocketAddr,
+    /// Remote server addresses and ports
+    pub remotes: Vec<RemoteEndpoint>,
+    /// Whether to randomize remote selection
+    pub remote_random: bool,
     /// Protocol (udp or tcp)
     pub protocol: String,
     /// Cipher name (e.g., CHACHA20-POLY1305)
@@ -26,13 +42,19 @@ pub struct OvpnConfig {
     /// CA certificate (PEM)
     pub ca_pem: String,
     /// Client certificate (PEM)
-    pub cert_pem: String,
+    pub cert_pem: Option<String>,
     /// Client private key (PEM)
-    pub key_pem: String,
+    pub key_pem: Option<String>,
     /// TLS-auth static key (hex-encoded lines)
     pub tls_auth_key: Option<Vec<u8>>,
+    /// TLS-crypt static key (hex-encoded lines)
+    pub tls_crypt_key: Option<Vec<u8>>,
     /// Key direction for tls-auth (0 or 1)
     pub key_direction: Option<u8>,
+    /// Whether auth-user-pass is enabled
+    pub auth_user_pass: bool,
+    /// Optional auth-user-pass file
+    pub auth_user_pass_file: Option<PathBuf>,
     /// Whether remote-cert-tls server is enabled
     pub remote_cert_tls: bool,
     /// Device type (tun or tap)
@@ -44,13 +66,17 @@ impl OvpnConfig {
     pub fn parse_file(path: &Path) -> Result<Self> {
         let content = std::fs::read_to_string(path)
             .with_context(|| format!("Failed to read .ovpn file: {}", path.display()))?;
-        Self::parse(&content)
+        Self::parse_with_base(&content, path.parent())
     }
 
     /// Parse .ovpn configuration from string content
     pub fn parse(content: &str) -> Result<Self> {
-        let mut remote_host = String::new();
-        let mut remote_port: u16 = 1194;
+        Self::parse_with_base(content, None)
+    }
+
+    fn parse_with_base(content: &str, base_dir: Option<&Path>) -> Result<Self> {
+        let mut remotes = Vec::new();
+        let mut remote_random = false;
         let mut protocol = "udp".to_string();
         let mut cipher = "AES-256-GCM".to_string();
         let mut data_ciphers = Vec::new();
@@ -58,29 +84,25 @@ impl OvpnConfig {
         let mut verb: u8 = 3;
         let mut remote_cert_tls = false;
         let mut key_direction: Option<u8> = None;
+        let mut auth_user_pass = false;
+        let mut auth_user_pass_file = None;
+        let mut client_cert_disabled = false;
         let mut dev = "tun".to_string();
 
-        // Extract inline blocks
-        let ca_pem = extract_inline_block(content, "ca")
-            .context("Missing <ca> block in .ovpn file")?;
-        let cert_pem = extract_inline_block(content, "cert")
-            .context("Missing <cert> block in .ovpn file")?;
-        let key_pem = extract_inline_block(content, "key")
-            .context("Missing <key> block in .ovpn file")?;
-        let tls_auth_raw = extract_inline_block(content, "tls-auth");
+        let mut ca_path = None;
+        let mut cert_path = None;
+        let mut key_path = None;
+        let mut tls_auth_path = None;
+        let mut tls_crypt_path = None;
 
-        // Parse tls-auth key from hex
-        let tls_auth_key = if let Some(ref raw) = tls_auth_raw {
-            Some(parse_static_key(raw)?)
-        } else {
-            None
-        };
+        let inline_ca_pem = extract_inline_block(content, "ca");
+        let inline_cert_pem = extract_inline_block(content, "cert");
+        let inline_key_pem = extract_inline_block(content, "key");
+        let inline_tls_auth = extract_inline_block(content, "tls-auth");
+        let inline_tls_crypt = extract_inline_block(content, "tls-crypt");
 
-        // Parse directives
         for line in content.lines() {
             let line = line.trim();
-
-            // Skip empty lines, comments, and inline block content
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
                 continue;
             }
@@ -89,11 +111,18 @@ impl OvpnConfig {
             match parts.next() {
                 Some("remote") => {
                     if let Some(host) = parts.next() {
-                        remote_host = host.to_string();
+                        let port = parts
+                            .next()
+                            .and_then(|p| p.parse::<u16>().ok())
+                            .unwrap_or(1194);
+                        remotes.push(RemoteEndpoint {
+                            host: host.to_string(),
+                            port,
+                        });
                     }
-                    if let Some(port) = parts.next() {
-                        remote_port = port.parse().unwrap_or(1194);
-                    }
+                }
+                Some("remote-random") => {
+                    remote_random = true;
                 }
                 Some("proto") => {
                     if let Some(p) = parts.next() {
@@ -123,6 +152,12 @@ impl OvpnConfig {
                 Some("remote-cert-tls") => {
                     remote_cert_tls = true;
                 }
+                Some("auth-user-pass") => {
+                    auth_user_pass = true;
+                    if let Some(path) = parts.next() {
+                        auth_user_pass_file = Some(resolve_config_path(base_dir, path));
+                    }
+                }
                 Some("key-direction") => {
                     if let Some(d) = parts.next() {
                         key_direction = Some(d.parse().unwrap_or(1));
@@ -133,21 +168,67 @@ impl OvpnConfig {
                         dev = d.to_string();
                     }
                 }
-                _ => {} // Ignore unknown directives
+                Some("setenv") => {
+                    if matches!(parts.next(), Some("CLIENT_CERT")) && matches!(parts.next(), Some("0")) {
+                        client_cert_disabled = true;
+                    }
+                }
+                Some("ca") => {
+                    if let Some(path) = parts.next() {
+                        ca_path = Some(resolve_config_path(base_dir, path));
+                    }
+                }
+                Some("cert") => {
+                    if let Some(path) = parts.next() {
+                        cert_path = Some(resolve_config_path(base_dir, path));
+                    }
+                }
+                Some("key") => {
+                    if let Some(path) = parts.next() {
+                        key_path = Some(resolve_config_path(base_dir, path));
+                    }
+                }
+                Some("tls-auth") => {
+                    if let Some(path) = parts.next() {
+                        tls_auth_path = Some(resolve_config_path(base_dir, path));
+                    }
+                }
+                Some("tls-crypt") => {
+                    if let Some(path) = parts.next() {
+                        tls_crypt_path = Some(resolve_config_path(base_dir, path));
+                    }
+                }
+                _ => {}
             }
         }
 
-        if remote_host.is_empty() {
+        if remotes.is_empty() {
             bail!("Missing 'remote' directive in .ovpn file");
         }
 
-        // Resolve remote address
-        let remote: SocketAddr = format!("{}:{}", remote_host, remote_port)
-            .parse()
-            .with_context(|| format!("Invalid remote address: {}:{}", remote_host, remote_port))?;
+        let ca_pem = load_inline_or_file("ca", inline_ca_pem, ca_path.as_deref())?
+            .context("Missing <ca> block or 'ca' file directive in .ovpn file")?;
+        let cert_pem = load_inline_or_file("cert", inline_cert_pem, cert_path.as_deref())?;
+        let key_pem = load_inline_or_file("key", inline_key_pem, key_path.as_deref())?;
+
+        let has_client_cert_material = cert_pem.is_some() || key_pem.is_some();
+        if has_client_cert_material && (cert_pem.is_none() || key_pem.is_none()) {
+            bail!("Client certificate configuration is incomplete: both cert and key are required");
+        }
+        if !client_cert_disabled && !auth_user_pass && !has_client_cert_material {
+            bail!("Missing client certificate/key in .ovpn file");
+        }
+
+        let tls_auth_key = load_inline_or_file("tls-auth", inline_tls_auth, tls_auth_path.as_deref())?
+            .map(|raw| parse_static_key(&raw))
+            .transpose()?;
+        let tls_crypt_key = load_inline_or_file("tls-crypt", inline_tls_crypt, tls_crypt_path.as_deref())?
+            .map(|raw| parse_static_key(&raw))
+            .transpose()?;
 
         Ok(Self {
-            remote,
+            remotes,
+            remote_random,
             protocol,
             cipher,
             data_ciphers,
@@ -157,10 +238,22 @@ impl OvpnConfig {
             cert_pem,
             key_pem,
             tls_auth_key,
+            tls_crypt_key,
             key_direction,
+            auth_user_pass,
+            auth_user_pass_file,
             remote_cert_tls,
             dev,
         })
+    }
+
+    /// Format a human-readable remote summary for logging.
+    pub fn remote_summary(&self) -> String {
+        if self.remotes.len() == 1 {
+            self.remotes[0].to_string()
+        } else {
+            format!("{} remotes (first: {})", self.remotes.len(), self.remotes[0])
+        }
     }
 }
 
@@ -179,6 +272,28 @@ fn extract_inline_block(content: &str, tag: &str) -> Option<String> {
     let block_start = start_idx + start_tag.len();
     let block = &content[block_start..end_idx];
     Some(block.trim().to_string())
+}
+
+fn resolve_config_path(base_dir: Option<&Path>, path: &str) -> PathBuf {
+    let path = PathBuf::from(path);
+    if path.is_absolute() {
+        path
+    } else if let Some(base_dir) = base_dir {
+        base_dir.join(path)
+    } else {
+        path
+    }
+}
+
+fn load_inline_or_file(label: &str, inline: Option<String>, path: Option<&Path>) -> Result<Option<String>> {
+    match (inline, path) {
+        (Some(value), _) => Ok(Some(value)),
+        (None, Some(path)) => Ok(Some(
+            std::fs::read_to_string(path)
+                .with_context(|| format!("Failed to read {} file: {}", label, path.display()))?,
+        )),
+        (None, None) => Ok(None),
+    }
 }
 
 /// Parse OpenVPN static key V1 format (hex lines) into 256-byte key
@@ -231,6 +346,45 @@ fn hex_decode(hex: &str) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
 
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "corevpn-ovpn-{}-{}-{}",
+                prefix,
+                std::process::id(),
+                unique
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn sample_static_key_block() -> String {
+        let line = "00112233445566778899aabbccddeeff";
+        format!(
+            "-----BEGIN OpenVPN Static key V1-----\n{0}\n{0}\n{0}\n{0}\n{0}\n{0}\n{0}\n{0}\n{0}\n{0}\n{0}\n{0}\n{0}\n{0}\n{0}\n{0}\n-----END OpenVPN Static key V1-----\n",
+            line
+        )
+    }
+
     #[test]
     fn test_extract_inline_block() {
         let content = "<ca>\n-----BEGIN CERTIFICATE-----\ntest\n-----END CERTIFICATE-----\n</ca>";
@@ -242,5 +396,114 @@ mod tests {
     fn test_hex_decode() {
         let bytes = hex_decode("deadbeef").unwrap();
         assert_eq!(bytes, vec![0xde, 0xad, 0xbe, 0xef]);
+    }
+
+    #[test]
+    fn test_parse_auth_user_pass_tls_crypt_profile() {
+        let content = r#"
+client
+dev tun
+proto udp
+remote 10.0.0.1 1194
+remote 10.0.0.2 443
+remote-random
+setenv CLIENT_CERT 0
+auth-user-pass
+<ca>
+-----BEGIN CERTIFICATE-----
+test
+-----END CERTIFICATE-----
+</ca>
+<tls-crypt>
+-----BEGIN OpenVPN Static key V1-----
+00112233445566778899aabbccddeeff
+00112233445566778899aabbccddeeff
+00112233445566778899aabbccddeeff
+00112233445566778899aabbccddeeff
+00112233445566778899aabbccddeeff
+00112233445566778899aabbccddeeff
+00112233445566778899aabbccddeeff
+00112233445566778899aabbccddeeff
+00112233445566778899aabbccddeeff
+00112233445566778899aabbccddeeff
+00112233445566778899aabbccddeeff
+00112233445566778899aabbccddeeff
+00112233445566778899aabbccddeeff
+00112233445566778899aabbccddeeff
+00112233445566778899aabbccddeeff
+00112233445566778899aabbccddeeff
+-----END OpenVPN Static key V1-----
+</tls-crypt>
+"#;
+
+        let config = OvpnConfig::parse(content).unwrap();
+
+        assert_eq!(config.remotes.len(), 2);
+        assert!(config.remote_random);
+        assert!(config.auth_user_pass);
+        assert!(config.cert_pem.is_none());
+        assert!(config.key_pem.is_none());
+        assert!(config.tls_crypt_key.is_some());
+    }
+
+    #[test]
+    fn test_parse_file_loads_relative_external_material() {
+        let temp_dir = TempDir::new("external-material");
+        let config_path = temp_dir.path.join("profile.ovpn");
+        let ca_pem = "-----BEGIN CERTIFICATE-----\nexternal-ca\n-----END CERTIFICATE-----\n";
+        let auth_file = temp_dir.path.join("auth.txt");
+
+        fs::write(temp_dir.path.join("ca.pem"), ca_pem).unwrap();
+        fs::write(temp_dir.path.join("ta.key"), sample_static_key_block()).unwrap();
+        fs::write(&auth_file, "user\npass\n").unwrap();
+        fs::write(
+            &config_path,
+            r#"
+client
+dev tun
+proto udp
+remote vpn.example.test 1194
+remote-random
+setenv CLIENT_CERT 0
+auth-user-pass auth.txt
+ca ca.pem
+tls-crypt ta.key
+"#,
+        )
+        .unwrap();
+
+        let config = OvpnConfig::parse_file(&config_path).unwrap();
+
+        assert_eq!(config.remotes.len(), 1);
+        assert!(config.remote_random);
+        assert!(config.auth_user_pass);
+        assert_eq!(config.auth_user_pass_file.as_deref(), Some(auth_file.as_path()));
+        assert_eq!(config.ca_pem.trim(), ca_pem.trim());
+        assert_eq!(config.tls_crypt_key.as_ref().unwrap().len(), 256);
+    }
+
+    #[test]
+    fn test_parse_rejects_incomplete_client_cert_material() {
+        let content = r#"
+client
+dev tun
+proto udp
+remote 10.0.0.1 1194
+<ca>
+-----BEGIN CERTIFICATE-----
+test
+-----END CERTIFICATE-----
+</ca>
+<cert>
+-----BEGIN CERTIFICATE-----
+client
+-----END CERTIFICATE-----
+</cert>
+"#;
+
+        let err = OvpnConfig::parse(content).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("both cert and key are required"));
     }
 }

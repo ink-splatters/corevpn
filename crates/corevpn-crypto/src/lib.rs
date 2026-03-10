@@ -28,7 +28,7 @@ pub use keys::{
 pub use cipher::{Cipher, CipherSuite, DataChannelKey, PacketCipher};
 pub use kdf::{derive_keys, openvpn_prf, KeyMaterial};
 pub use cert::{CertificateAuthority, Certificate, CertificateRequest, parse_static_key};
-pub use hmac_auth::HmacAuth;
+pub use hmac_auth::{HmacAuth, TlsCryptKey};
 
 /// Securely generate random bytes
 pub fn random_bytes<const N: usize>() -> [u8; N] {
