@@ -1,0 +1,9 @@
+[recipients]
+  ink-splatters = "age19zh40my94vynj4fglclmx04c4axh7033gg8d34nfc4nmmv5plc5qvh6vth"
+
+[groups]
+
+[files]
+  [files.default]
+    filename = ".kiln.env"
+    access = ["*"]
