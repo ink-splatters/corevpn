@@ -483,15 +483,24 @@ pub fn create_client_config(
     }
 
     let verifier = Arc::new(CoreVpnServerVerifier::new(Arc::new(root_store)));
+    let builder = if client_cert.is_none() {
+        // Interop fallback: several OpenVPN providers use auth-user-pass with
+        // CLIENT_CERT 0 and request a certificate anyway during TLS 1.3. rustls
+        // stalls in that path against Proton, while TLS 1.2 follows the
+        // long-established OpenVPN certificate-less flow.
+        ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS12])
+    } else {
+        ClientConfig::builder()
+    };
 
     let config = if let Some((cert_chain, key)) = client_cert {
-        ClientConfig::builder()
+        builder
             .dangerous()
             .with_custom_certificate_verifier(verifier)
             .with_client_auth_cert(cert_chain, key)
             .map_err(|e| ProtocolError::TlsError(e.to_string()))?
     } else {
-        ClientConfig::builder()
+        builder
             .dangerous()
             .with_custom_certificate_verifier(verifier)
             .with_no_client_auth()
@@ -504,9 +513,62 @@ pub fn create_client_config(
 mod tests {
     use super::*;
 
-    // Basic test - just verifies compilation
+    use corevpn_crypto::CertificateAuthority;
+
+    fn install_crypto_provider() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+
     #[test]
     fn test_tls_handler_creation() {
-        // Would need valid certs to create a real handler
+        install_crypto_provider();
+        let ca = CertificateAuthority::new("CoreVPN Test CA", "CoreVPN", 30).unwrap();
+        let config = create_client_config(
+            load_certs_from_pem(ca.certificate_pem()).unwrap(),
+            None,
+        )
+        .unwrap();
+        let server_name = rustls::pki_types::ServerName::try_from("corevpn")
+            .unwrap()
+            .to_owned();
+
+        let handler = TlsClientHandler::new(config, server_name).unwrap();
+        assert!(handler.is_handshaking());
+    }
+
+    #[test]
+    fn test_create_client_config_without_client_cert_is_tls12_only() {
+        install_crypto_provider();
+        let ca = CertificateAuthority::new("CoreVPN Test CA", "CoreVPN", 30).unwrap();
+        let config = create_client_config(
+            load_certs_from_pem(ca.certificate_pem()).unwrap(),
+            None,
+        )
+        .unwrap();
+
+        let debug = format!("{config:?}");
+        assert!(debug.contains("TLSv1_2"));
+        assert!(!debug.contains("TLSv1_3"));
+    }
+
+    #[test]
+    fn test_create_client_config_with_client_cert_keeps_default_versions() {
+        install_crypto_provider();
+        let ca = CertificateAuthority::new("CoreVPN Test CA", "CoreVPN", 30).unwrap();
+        let client_cert = ca
+            .issue_client_certificate("user@example.com", Some("user@example.com"), 30)
+            .unwrap();
+        let config = create_client_config(
+            load_certs_from_pem(ca.certificate_pem()).unwrap(),
+            Some((
+                load_certs_from_pem(&client_cert.cert_pem).unwrap(),
+                load_key_from_pem(&client_cert.key_pem).unwrap(),
+            )),
+        )
+        .unwrap();
+
+        let debug = format!("{config:?}");
+        assert!(debug.contains("TLSv1_2"));
+        assert!(debug.contains("TLSv1_3"));
     }
 }

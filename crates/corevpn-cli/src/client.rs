@@ -1,21 +1,24 @@
 //! VPN Client Connection Logic
 //!
 //! Implements the full OpenVPN-compatible client handshake and data channel,
-//! including tls-auth, TLS 1.3, KeyMethodV2 exchange, and TUN forwarding.
+//! including tls-auth, tls-crypt, TLS 1.3, KeyMethodV2 exchange, and TUN forwarding.
 
+use std::io::IsTerminal;
+#[cfg(target_os = "linux")]
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
-use tokio::net::UdpSocket;
+use dialoguer::{Input, Password};
+use tokio::net::{UdpSocket, lookup_host};
 use tracing::{debug, info, warn, error};
 
-use corevpn_crypto::{CipherSuite, HmacAuth, KeyMaterial};
+use corevpn_crypto::{CipherSuite, HmacAuth, KeyMaterial, TlsCryptKey};
 use corevpn_protocol::{
     KeyMethodV2, ProcessedPacket, ProtocolSession, ProtocolState,
     PushReply, TlsClientHandler, create_client_config, load_certs_from_pem, load_key_from_pem,
 };
 
-use crate::ovpn::OvpnConfig;
+use crate::ovpn::{OvpnConfig, RemoteEndpoint};
 
 /// Events emitted during a VPN connection lifecycle.
 ///
@@ -50,6 +53,32 @@ pub struct VpnClient {
     config: OvpnConfig,
 }
 
+#[derive(Debug)]
+struct ClientCredentials {
+    username: String,
+    password: String,
+}
+
+struct ResolvedRemote {
+    label: String,
+    addr: std::net::SocketAddr,
+}
+
+fn credentials_from_pair(
+    username: Option<String>,
+    password: Option<String>,
+) -> Result<Option<ClientCredentials>> {
+    match (username, password) {
+        (Some(username), Some(password)) => Ok(Some(ClientCredentials { username, password })),
+        (Some(_), None) | (None, Some(_)) => {
+            bail!(
+                "Credentials env vars must be set as a pair: COREVPN_USERNAME/COREVPN_PASSWORD or OPENVPN_USERNAME/OPENVPN_PASSWORD"
+            );
+        }
+        (None, None) => Ok(None),
+    }
+}
+
 impl VpnClient {
     /// Create a new VPN client from parsed .ovpn config
     pub fn new(config: OvpnConfig) -> Self {
@@ -70,7 +99,8 @@ impl VpnClient {
         &self,
         event_tx: Option<tokio::sync::mpsc::UnboundedSender<ConnectionEvent>>,
     ) -> Result<()> {
-        info!("Connecting to {} via {}...", self.config.remote, self.config.protocol);
+        let remote = self.resolve_remote().await?;
+        info!("Connecting to {} via {}...", remote.label, self.config.protocol);
 
         // Determine cipher suite
         let cipher_suite = match self.config.cipher.to_uppercase().as_str() {
@@ -82,15 +112,23 @@ impl VpnClient {
         // Bind UDP socket
         let socket = UdpSocket::bind("0.0.0.0:0").await
             .context("Failed to bind UDP socket")?;
-        socket.connect(self.config.remote).await
+        socket.connect(remote.addr).await
             .context("Failed to connect UDP socket")?;
         info!("Bound local socket to {}", socket.local_addr()?);
 
         // Create protocol session (client side)
         let mut session = ProtocolSession::new_client(cipher_suite);
 
-        // Set up tls-auth if configured
-        if let Some(ref ta_key_bytes) = self.config.tls_auth_key {
+        // Set up tls-crypt or tls-auth if configured
+        if let Some(ref tls_crypt_key_bytes) = self.config.tls_crypt_key {
+            let tls_crypt_key: [u8; 256] = tls_crypt_key_bytes[..256]
+                .try_into()
+                .context("tls-crypt key must be 256 bytes")?;
+            let tls_crypt = TlsCryptKey::from_ta_key(&tls_crypt_key, false)
+                .map_err(|e| anyhow::anyhow!("Failed to create tls-crypt key: {}", e))?;
+            session.set_tls_crypt(tls_crypt);
+            info!("tls-crypt enabled");
+        } else if let Some(ref ta_key_bytes) = self.config.tls_auth_key {
             let ta_key: [u8; 256] = ta_key_bytes[..256].try_into()
                 .context("tls-auth key must be 256 bytes")?;
             let key_dir = self.config.key_direction;
@@ -99,6 +137,8 @@ impl VpnClient {
             session.set_tls_auth(hmac_auth);
             info!("tls-auth enabled (key-direction: {:?})", key_dir);
         }
+
+        let credentials = self.load_auth_credentials()?;
 
         // Phase 1: Send hard reset to server
         info!("Sending HARD_RESET_CLIENT_V2...");
@@ -147,17 +187,21 @@ impl VpnClient {
         let pre_master: [u8; 48] = corevpn_crypto::random_bytes();
         let client_random1: [u8; 32] = corevpn_crypto::random_bytes();
         let client_random2: [u8; 32] = corevpn_crypto::random_bytes();
+        let mut options = format!(
+            "V4,dev-type tun,link-mtu 1560,tun-mtu 1500,proto UDPv4,cipher {},auth [null-digest],keysize 256,key-method 2,tls-client",
+            self.config.cipher
+        );
+        if credentials.is_some() {
+            options.push_str(",auth-user-pass");
+        }
 
         let client_km = KeyMethodV2 {
             pre_master,
             random1: client_random1,
             random2: client_random2,
-            options: format!(
-                "V4,dev-type tun,link-mtu 1560,tun-mtu 1500,proto UDPv4,cipher {},auth [null-digest],keysize 256,key-method 2,tls-client",
-                self.config.cipher
-            ),
-            username: None,
-            password: None,
+            options,
+            username: credentials.as_ref().map(|creds| creds.username.clone()),
+            password: credentials.as_ref().map(|creds| creds.password.clone()),
             peer_info: Some(format!(
                 "IV_VER=corevpn-0.4.0\nIV_PLAT=linux\nIV_NCP=2\nIV_TCPNL=1\nIV_PROTO=30\nIV_CIPHERS=CHACHA20-POLY1305:AES-256-GCM:AES-128-GCM\n"
             )),
@@ -194,12 +238,7 @@ impl VpnClient {
                     tls.process_tls_records(records)
                         .map_err(|e| anyhow::anyhow!("TLS processing failed: {}", e))?;
 
-                    // Send any pending ACKs
-                    if session.should_send_ack() {
-                        if let Some(ack) = session.create_ack_packet() {
-                            socket.send(&ack).await?;
-                        }
-                    }
+                    self.flush_pending_ack(&mut session, &socket, "during TLS handshake").await?;
 
                     if tls.is_handshake_complete() {
                         // Handshake just completed. Write the KM2 plaintext
@@ -236,6 +275,7 @@ impl VpnClient {
                 }
                 ProcessedPacket::None => {
                     // ACK or other non-data packet, continue
+                    self.flush_pending_ack(&mut session, &socket, "during TLS handshake").await?;
                 }
                 other => {
                     debug!("Unexpected packet during handshake: {:?}", other);
@@ -305,25 +345,14 @@ impl VpnClient {
                     tls.process_tls_records(records)
                         .map_err(|e| anyhow::anyhow!("TLS processing failed: {}", e))?;
 
-                    // Send ACKs
-                    if session.should_send_ack() {
-                        if let Some(ack) = session.create_ack_packet() {
-                            socket.send(&ack).await?;
-                            debug!("Sent ACK during KM exchange");
-                        }
-                    }
+                    self.flush_pending_ack(&mut session, &socket, "during KM exchange").await?;
 
                     // Flush any TLS responses
                     self.flush_tls_to_socket(&mut tls, &mut session, &socket).await?;
                 }
                 ProcessedPacket::None => {
                     debug!("Got None (ACK) during KM exchange");
-                    // May need to send ACKs back
-                    if session.should_send_ack() {
-                        if let Some(ack) = session.create_ack_packet() {
-                            socket.send(&ack).await?;
-                        }
-                    }
+                    self.flush_pending_ack(&mut session, &socket, "during KM exchange").await?;
                 }
                 other => {
                     debug!("Unexpected packet during key exchange: {:?}", other);
@@ -435,17 +464,21 @@ impl VpnClient {
         let ca_certs = load_certs_from_pem(&self.config.ca_pem)
             .map_err(|e| anyhow::anyhow!("Failed to load CA cert: {}", e))?;
 
-        // Parse client certificate and key for mTLS
-        let client_certs = load_certs_from_pem(&self.config.cert_pem)
-            .map_err(|e| anyhow::anyhow!("Failed to load client cert: {}", e))?;
-        let client_key = load_key_from_pem(&self.config.key_pem)
-            .map_err(|e| anyhow::anyhow!("Failed to load client key: {}", e))?;
+        let client_cert = match (&self.config.cert_pem, &self.config.key_pem) {
+            (Some(cert_pem), Some(key_pem)) => {
+                let client_certs = load_certs_from_pem(cert_pem)
+                    .map_err(|e| anyhow::anyhow!("Failed to load client cert: {}", e))?;
+                let client_key = load_key_from_pem(key_pem)
+                    .map_err(|e| anyhow::anyhow!("Failed to load client key: {}", e))?;
+                Some((client_certs, client_key))
+            }
+            (None, None) => None,
+            _ => bail!("Incomplete client certificate configuration: both cert and key are required"),
+        };
 
         // Create TLS config
-        let tls_config = create_client_config(
-            ca_certs,
-            Some((client_certs, client_key)),
-        ).map_err(|e| anyhow::anyhow!("Failed to create TLS config: {}", e))?;
+        let tls_config = create_client_config(ca_certs, client_cert)
+            .map_err(|e| anyhow::anyhow!("Failed to create TLS config: {}", e))?;
 
         // Create TLS handler - use "corevpn" as server name (will be validated by our custom verifier)
         let server_name = rustls::pki_types::ServerName::try_from("corevpn")
@@ -454,6 +487,77 @@ impl VpnClient {
 
         TlsClientHandler::new(tls_config, server_name)
             .map_err(|e| anyhow::anyhow!("Failed to create TLS handler: {}", e))
+    }
+
+    async fn resolve_remote(&self) -> Result<ResolvedRemote> {
+        let remote = self.pick_remote();
+        let addr = lookup_host((remote.host.as_str(), remote.port))
+            .await
+            .with_context(|| format!("Failed to resolve remote {}", remote))?
+            .next()
+            .with_context(|| format!("No socket addresses found for remote {}", remote))?;
+
+        Ok(ResolvedRemote {
+            label: remote.to_string(),
+            addr,
+        })
+    }
+
+    fn pick_remote(&self) -> RemoteEndpoint {
+        if self.config.remotes.len() == 1 || !self.config.remote_random {
+            return self.config.remotes[0].clone();
+        }
+
+        let random = u64::from_be_bytes(corevpn_crypto::random_bytes::<8>());
+        let idx = (random as usize) % self.config.remotes.len();
+        self.config.remotes[idx].clone()
+    }
+
+    fn load_auth_credentials(&self) -> Result<Option<ClientCredentials>> {
+        if !self.config.auth_user_pass {
+            return Ok(None);
+        }
+
+        if let Some(path) = &self.config.auth_user_pass_file {
+            let content = std::fs::read_to_string(path)
+                .with_context(|| format!("Failed to read auth-user-pass file: {}", path.display()))?;
+            let mut lines = content.lines().map(str::trim).filter(|line| !line.is_empty());
+            let username = lines
+                .next()
+                .context("auth-user-pass file is missing the username line")?;
+            let password = lines
+                .next()
+                .context("auth-user-pass file is missing the password line")?;
+            return Ok(Some(ClientCredentials {
+                username: username.to_string(),
+                password: password.to_string(),
+            }));
+        }
+
+        let env_username = std::env::var("COREVPN_USERNAME")
+            .ok()
+            .or_else(|| std::env::var("OPENVPN_USERNAME").ok());
+        let env_password = std::env::var("COREVPN_PASSWORD")
+            .ok()
+            .or_else(|| std::env::var("OPENVPN_PASSWORD").ok());
+        if let Some(credentials) = credentials_from_pair(env_username, env_password)? {
+            return Ok(Some(credentials));
+        }
+
+        if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+            bail!("auth-user-pass is enabled but no credentials source is available");
+        }
+
+        let username = Input::<String>::new()
+            .with_prompt("OpenVPN username")
+            .interact_text()
+            .context("Failed to read OpenVPN username")?;
+        let password = Password::new()
+            .with_prompt("OpenVPN password")
+            .interact()
+            .context("Failed to read OpenVPN password")?;
+
+        Ok(Some(ClientCredentials { username, password }))
     }
 
     /// Create and configure the TUN device
@@ -469,8 +573,22 @@ impl VpnClient {
             .mtu(1500)
             .up();
 
-        let dev = tun::create_as_async(&config)
-            .context("Failed to create TUN device. Are you running as root/with CAP_NET_ADMIN?")?;
+        let dev = match tun::create_as_async(&config) {
+            Ok(dev) => dev,
+            #[cfg(target_os = "macos")]
+            Err(tun::Error::Io(io_err))
+                if io_err.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                return Err(anyhow::anyhow!(
+                    "Failed to create TUN device: macOS denied utun interface configuration (run corevpn with sudo or a privileged helper)"
+                ));
+            }
+            Err(err) => {
+                return Err(anyhow::Error::new(err).context(
+                    "Failed to create TUN device. Are you running as root/with CAP_NET_ADMIN?",
+                ));
+            }
+        };
 
         info!("TUN device created");
 
@@ -530,6 +648,23 @@ impl VpnClient {
         Ok(())
     }
 
+    /// Flush any pending reliable transport ACK immediately.
+    ///
+    /// OpenVPN peers may pace control channel fragments on ACK reception, so
+    /// waiting for the delayed-ACK timer can stall multi-packet TLS flights.
+    async fn flush_pending_ack(
+        &self,
+        session: &mut ProtocolSession,
+        socket: &UdpSocket,
+        context: &str,
+    ) -> Result<()> {
+        if let Some(ack) = session.create_ack_packet() {
+            socket.send(&ack).await?;
+            debug!("Sent ACK {}", context);
+        }
+        Ok(())
+    }
+
     /// Try to parse server KeyMethodV2 and PUSH_REPLY from accumulated plaintext
     fn try_parse_server_messages(
         &self,
@@ -575,6 +710,15 @@ impl VpnClient {
                 *push_reply = Some(PushReply::parse(msg_str)
                     .map_err(|e| anyhow::anyhow!("Failed to parse PUSH_REPLY: {}", e))?);
                 info!("Received PUSH_REPLY");
+            } else if msg_str.starts_with("AUTH_FAILED") {
+                let reason = msg_str
+                    .strip_prefix("AUTH_FAILED")
+                    .unwrap_or("")
+                    .trim_start_matches(',');
+                if reason.is_empty() {
+                    bail!("Authentication failed");
+                }
+                bail!("Authentication failed: {}", reason);
             } else if msg_str.contains("AUTH_PENDING") {
                 info!("Server requires authentication (pending)");
                 total_plaintext.clear();
@@ -689,18 +833,14 @@ impl VpnClient {
                                 }
                                 Ok(ProcessedPacket::None) => {
                                     // ACK or keepalive - send ACK if needed
-                                    if session.should_send_ack() {
-                                        if let Some(ack) = session.create_ack_packet() {
-                                            let _ = socket.send(&ack).await;
-                                        }
+                                    if let Some(ack) = session.create_ack_packet() {
+                                        let _ = socket.send(&ack).await;
                                     }
                                 }
                                 Ok(ProcessedPacket::TlsData(_)) => {
                                     debug!("Received post-handshake TLS data (ignored)");
-                                    if session.should_send_ack() {
-                                        if let Some(ack) = session.create_ack_packet() {
-                                            let _ = socket.send(&ack).await;
-                                        }
+                                    if let Some(ack) = session.create_ack_packet() {
+                                        let _ = socket.send(&ack).await;
                                     }
                                 }
                                 Ok(other) => {
@@ -780,6 +920,9 @@ fn calculate_km_size(data: &[u8]) -> Result<usize> {
 
 /// Add a route via the OS
 fn add_route(network: &str, netmask: &str, gateway: &str) -> Result<()> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = (network, netmask, gateway);
+
     #[cfg(target_os = "linux")]
     {
         // Convert netmask to prefix length
@@ -807,4 +950,142 @@ fn add_route(network: &str, netmask: &str, gateway: &str) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "corevpn-{}-{}-{}",
+                prefix,
+                std::process::id(),
+                unique
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn sample_config() -> OvpnConfig {
+        OvpnConfig {
+            remotes: vec![RemoteEndpoint {
+                host: "127.0.0.1".to_string(),
+                port: 1194,
+            }],
+            remote_random: false,
+            protocol: "udp".to_string(),
+            cipher: "AES-256-GCM".to_string(),
+            data_ciphers: vec![],
+            auth: "SHA256".to_string(),
+            verb: 3,
+            ca_pem: String::new(),
+            cert_pem: None,
+            key_pem: None,
+            tls_auth_key: None,
+            tls_crypt_key: None,
+            key_direction: None,
+            auth_user_pass: false,
+            auth_user_pass_file: None,
+            remote_cert_tls: false,
+            dev: "tun".to_string(),
+        }
+    }
+
+    fn dummy_server_km() -> KeyMethodV2 {
+        KeyMethodV2 {
+            pre_master: [0u8; 48],
+            random1: [1u8; 32],
+            random2: [2u8; 32],
+            options: "V4".to_string(),
+            username: None,
+            password: None,
+            peer_info: None,
+        }
+    }
+
+    #[test]
+    fn test_credentials_from_pair_accepts_complete_values() {
+        let credentials = credentials_from_pair(
+            Some("openvpn-user".to_string()),
+            Some("openvpn-pass".to_string()),
+        )
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(credentials.username, "openvpn-user");
+        assert_eq!(credentials.password, "openvpn-pass");
+    }
+
+    #[test]
+    fn test_credentials_from_pair_rejects_partial_values() {
+        let err = credentials_from_pair(Some("openvpn-user".to_string()), None).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("COREVPN_USERNAME/COREVPN_PASSWORD or OPENVPN_USERNAME/OPENVPN_PASSWORD"));
+    }
+
+    #[test]
+    fn test_load_auth_credentials_from_auth_file() {
+        let temp_dir = TempDir::new("auth-file");
+        let auth_path = temp_dir.path.join("auth.txt");
+        fs::write(&auth_path, "\n proton-user \n\n proton-pass \n").unwrap();
+
+        let mut config = sample_config();
+        config.auth_user_pass = true;
+        config.auth_user_pass_file = Some(auth_path);
+
+        let credentials = VpnClient::new(config).load_auth_credentials().unwrap().unwrap();
+
+        assert_eq!(credentials.username, "proton-user");
+        assert_eq!(credentials.password, "proton-pass");
+    }
+
+    #[test]
+    fn test_try_parse_server_messages_auth_failed_without_reason() {
+        let client = VpnClient::new(sample_config());
+        let mut total_plaintext = b"AUTH_FAILED\0".to_vec();
+        let mut server_km = Some(dummy_server_km());
+        let mut push_reply = None;
+
+        let err = client
+            .try_parse_server_messages(&mut total_plaintext, &mut server_km, &mut push_reply)
+            .unwrap_err();
+
+        assert_eq!(err.to_string(), "Authentication failed");
+    }
+
+    #[test]
+    fn test_try_parse_server_messages_auth_failed_with_reason() {
+        let client = VpnClient::new(sample_config());
+        let mut total_plaintext = b"AUTH_FAILED,bad credentials\0".to_vec();
+        let mut server_km = Some(dummy_server_km());
+        let mut push_reply = None;
+
+        let err = client
+            .try_parse_server_messages(&mut total_plaintext, &mut server_km, &mut push_reply)
+            .unwrap_err();
+
+        assert_eq!(err.to_string(), "Authentication failed: bad credentials");
+    }
 }
